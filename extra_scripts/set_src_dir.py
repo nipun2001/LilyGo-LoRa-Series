@@ -11,4 +11,6 @@ if not isdir(src_dir):
     env.Exit(f"custom_src_dir does not exist: {src_dir}")
 
 env.Replace(PROJECT_SRC_DIR=src_dir)
+# Allow TX/RX sketches to include shared headers from the parent example folder.
+env.Append(CPPPATH=[join(src_dir, "..")])
 print(f"Using source directory: {src_dir}")
