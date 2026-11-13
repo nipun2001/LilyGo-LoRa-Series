@@ -1,12 +1,12 @@
 /*
   TX pipeline:
-    1) Audio generation writes 16 kHz PCM into a ring buffer
+    1) A 16 kHz producer writes dummy PCM into a ring buffer
+       (same size as real audio; no sine synthesis)
     2) Radio task pulls a packet's worth of samples when the SX1280 is idle
     3) Packet = 4-byte sequence number + PCM samples
 */
 
 #include <RadioLib.h>
-#include <math.h>
 #include "PcmRingBuffer.h"
 
 #define I2C_SDA                     18
@@ -41,10 +41,9 @@
 * The 2.4G version does not have a power amplifier (PA). The permissible power setting is 13dBm.
 * If it is a version with a built-in PA, do not set the maximum power beyond 3dBm.
 */
-#define CONFIG_RADIO_OUTPUT_POWER   3
+#define CONFIG_RADIO_OUTPUT_POWER   0           // MAX 3dBM for PA version
 
 const uint16_t SAMPLE_RATE = 16000;
-const uint16_t TONE_FREQUENCY = 440;
 const uint32_t GENERATE_BATCH_SAMPLES = 16;
 const uint32_t GENERATE_BATCH_PERIOD_US = 1000;
 const size_t PACKET_HEADER_SIZE = 4;
@@ -70,16 +69,17 @@ int16_t packetSamples[SAMPLES_PER_PACKET];
 TaskHandle_t radioTaskHandle = nullptr;
 volatile bool radioReady = false;
 
-float phase = 0.0f;
 uint32_t packetSequence = 0;
 uint32_t packetsSent = 0;
 uint32_t txStartFailures = 0;
-uint32_t txStarveEvents = 0;
+uint32_t txWaitForSamplesEvents = 0;
 
 uint32_t lastStartTransmitUs = 0;
 uint32_t lastFinishTransmitUs = 0;
 uint32_t maxStartTransmitUs = 0;
 uint32_t maxFinishTransmitUs = 0;
+uint32_t lastStatsPacketsSent = 0;
+uint32_t lastStatsMs = 0;
 
 void IRAM_ATTR setFlag(void)
 {
@@ -90,19 +90,10 @@ void IRAM_ATTR setFlag(void)
     }
 }
 
-int16_t generatePcmSample()
-{
-    int16_t sample = (int16_t)(12000.0f * sinf(phase));
-    phase += 2.0f * PI * (float)TONE_FREQUENCY / (float)SAMPLE_RATE;
-    if (phase >= 2.0f * PI) {
-        phase -= 2.0f * PI;
-    }
-    return sample;
-}
-
 void audioGenerateTask(void* /*pv*/)
 {
     uint32_t nextBatchUs = micros();
+    uint16_t dummySample = 0;
 
     while (true) {
         uint32_t now = micros();
@@ -110,7 +101,8 @@ void audioGenerateTask(void* /*pv*/)
 
         while ((int32_t)(now - nextBatchUs) >= 0) {
             for (uint32_t i = 0; i < GENERATE_BATCH_SAMPLES; i++) {
-                pcmBuffer.push(generatePcmSample());
+                pcmBuffer.push((int16_t)dummySample);
+                dummySample++;
             }
             nextBatchUs += GENERATE_BATCH_PERIOD_US;
             batches++;
@@ -134,7 +126,7 @@ void waitForSamples()
         return;
     }
 
-    txStarveEvents++;
+    txWaitForSamplesEvents++;
     while (pcmBuffer.available() < SAMPLES_PER_PACKET) { // check if the buffer has no packets
         vTaskDelay(1);
     }
@@ -142,6 +134,7 @@ void waitForSamples()
 
 bool startAudioPacket()
 {
+    // Reading sample data from the buffer and Writing the data samples into 'packetSamples' 
     if (pcmBuffer.popN(packetSamples, SAMPLES_PER_PACKET) != SAMPLES_PER_PACKET) {
         return false;
     }
@@ -203,22 +196,36 @@ void radioTransmitTask(void* /*pv*/)
 
 void printStats()
 {
+    const uint32_t nowMs = millis();
+    const uint32_t elapsedMs = (lastStatsMs == 0) ? STATS_PERIOD_MS : (nowMs - lastStatsMs);
+    const uint32_t txDelta = packetsSent - lastStatsPacketsSent;
+    const size_t payloadBytes = PACKET_SIZE - PACKET_HEADER_SIZE;
+    const float kbps = (elapsedMs == 0) ? 0.0f : (8.0f * (float)txDelta * (float)payloadBytes / (float)elapsedMs);
+
     Serial.print(F("[TX] packets="));
     Serial.print(packetsSent);
     Serial.print(F(" seq="));
     Serial.print(packetSequence);
+    Serial.print(F(" kbps="));
+    Serial.print(kbps, 2);
     Serial.print(F(" buf="));
     Serial.print(pcmBuffer.available());
     Serial.print('/');
     Serial.print(pcmBuffer.capacity);
-    Serial.print(F(" ("));
-    Serial.print(pcmBuffer.occupancyPercent());
-    Serial.print(F("%) ovf="));
+    Serial.print(F(" min="));
+    Serial.print(pcmBuffer.windowMinOccupancy());
+    Serial.print(F(" max="));
+    Serial.print(pcmBuffer.windowMaxOccupancy());
+    Serial.print(F(" (life "));
+    Serial.print(pcmBuffer.minOccupancy());
+    Serial.print('/');
+    Serial.print(pcmBuffer.maxOccupancy());
+    Serial.print(F(") ovf="));
     Serial.print(pcmBuffer.overflowCount());
     Serial.print(F(" und="));
     Serial.print(pcmBuffer.underflowCount());
     Serial.print(F(" starve="));
-    Serial.print(txStarveEvents);
+    Serial.print(txWaitForSamplesEvents);
     Serial.print(F(" startUs="));
     Serial.print(lastStartTransmitUs);
     Serial.print('/');
@@ -229,11 +236,43 @@ void printStats()
     Serial.print(maxFinishTransmitUs);
     Serial.print(F(" fail="));
     Serial.println(txStartFailures);
+
+    lastStatsPacketsSent = packetsSent;
+    lastStatsMs = nowMs;
+    pcmBuffer.resetOccupancyWindow();
+}
+
+void printConfiguration()
+{
+    Serial.println(F("[CONFIG] role=TX"));
+#if defined(USE_FLRC)
+    Serial.print(F("[CONFIG] mode=FLRC frequencyMHz="));
+    Serial.print(CONFIG_RADIO_FREQ, 1);
+    Serial.print(F(" bitrateKbps="));
+    Serial.print(CONFIG_FLRC_BIT_RATE);
+    Serial.println(F(" codingRate=2/3 preambleSymbols=16"));
+#else
+    Serial.print(F("[CONFIG] mode=LoRa frequencyMHz="));
+    Serial.print(CONFIG_RADIO_FREQ, 1);
+    Serial.print(F(" bandwidthKHz=1625 spreadingFactor=5 codingRate=4/5"));
+    Serial.println(F(" preambleSymbols=12 syncWord=private"));
+#endif
+    Serial.print(F("[CONFIG] powerDbm="));
+    Serial.print(CONFIG_RADIO_OUTPUT_POWER);
+    Serial.print(F(" sampleRateHz="));
+    Serial.print(SAMPLE_RATE);
+    Serial.print(F(" packetBytes="));
+    Serial.print(PACKET_SIZE);
+    Serial.print(F(" samplesPerPacket="));
+    Serial.print(SAMPLES_PER_PACKET);
+    Serial.print(F(" pcmBufferSamples="));
+    Serial.println(PCM_BUFFER_SAMPLES);
 }
 
 void setup()
 {
     Serial.begin(115200);
+    delay(1500);   // adding delay so we do not miss any log statements, by giving time for the serial monitor to start
     pinMode(BOARD_LED, OUTPUT);
     SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
 
@@ -252,9 +291,9 @@ void setup()
 #else
     ConfigLoRa_t config;
     config.frequency = CONFIG_RADIO_FREQ;
-    config.bandwidth = 812.5;
-    config.spreadingFactor = 5;
-    config.codingRate = 7;
+    config.bandwidth = 1625;  //  Bandwidth: 203.125 kHz, 406.25 kHz, 812.5 kHz, 1625 kHz
+    config.spreadingFactor = 5;  // Spreading Factor: SF5 to SF12
+    config.codingRate = 5;     //  Coding rates: 4/5, 4/6, 4/7, 4/8, 4/5 LI (requires SF5–SF10) 
     config.syncWord = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;
     config.power = CONFIG_RADIO_OUTPUT_POWER;
     config.preambleLength = 12;
@@ -287,14 +326,31 @@ void setup()
     }
 #endif
 
+    printConfiguration();
     Serial.print(F("[SX1280PA] Packet size "));
     Serial.print(PACKET_SIZE);
     Serial.print(F(" bytes, "));
     Serial.print(SAMPLES_PER_PACKET);
     Serial.println(F(" samples"));
 
-    xTaskCreatePinnedToCore(audioGenerateTask, "pcmGen", 4096, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(radioTransmitTask, "radioTx", 4096, NULL, 3, &radioTaskHandle, 1);
+    xTaskCreatePinnedToCore(
+        audioGenerateTask, 
+        "pcmGen", 
+        4096, 
+        NULL, 
+        2, 
+        NULL, 
+        0
+    );
+    xTaskCreatePinnedToCore(
+        radioTransmitTask, 
+        "radioTx", 
+        4096, 
+        NULL, 
+        3, 
+        &radioTaskHandle, 
+        1
+    );
     radioReady = true;
 }
 

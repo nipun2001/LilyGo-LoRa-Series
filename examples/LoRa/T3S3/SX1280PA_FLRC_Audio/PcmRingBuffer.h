@@ -11,7 +11,11 @@ public:
           tail(0),
           count(0),
           overflows(0),
-          underflows(0)
+          underflows(0),
+          occupancyMin(capacitySamples),
+          occupancyMax(0),
+          windowMin(capacitySamples),
+          windowMax(0)
     {
         data = new int16_t[capacitySamples];
     }
@@ -51,6 +55,7 @@ public:
         data[head] = sample;
         head = (head + 1) % capacity;
         count++;
+        noteOccupancyLocked();
         portEXIT_CRITICAL(&mux);
         return true;
     }
@@ -66,6 +71,7 @@ public:
         *sample = data[tail];
         tail = (tail + 1) % capacity;
         count--;
+        noteOccupancyLocked();
         portEXIT_CRITICAL(&mux);
         return true;
     }
@@ -98,14 +104,73 @@ public:
         return n;
     }
 
+    size_t minOccupancy() const
+    {
+        portENTER_CRITICAL(&mux);
+        const size_t n = (occupancyMax == 0) ? 0 : occupancyMin;
+        portEXIT_CRITICAL(&mux);
+        return n;
+    }
+
+    size_t maxOccupancy() const
+    {
+        portENTER_CRITICAL(&mux);
+        const size_t n = occupancyMax;
+        portEXIT_CRITICAL(&mux);
+        return n;
+    }
+
+    size_t windowMinOccupancy() const
+    {
+        portENTER_CRITICAL(&mux);
+        const size_t n = (windowMax == 0 && count == 0) ? 0 : windowMin;
+        portEXIT_CRITICAL(&mux);
+        return n;
+    }
+
+    size_t windowMaxOccupancy() const
+    {
+        portENTER_CRITICAL(&mux);
+        const size_t n = windowMax;
+        portEXIT_CRITICAL(&mux);
+        return n;
+    }
+
+    void resetOccupancyWindow()
+    {
+        portENTER_CRITICAL(&mux);
+        windowMin = count;
+        windowMax = count;
+        portEXIT_CRITICAL(&mux);
+    }
+
     const size_t capacity;
 
 private:
+    void noteOccupancyLocked()
+    {
+        if (count < occupancyMin) {
+            occupancyMin = count;
+        }
+        if (count > occupancyMax) {
+            occupancyMax = count;
+        }
+        if (count < windowMin) {
+            windowMin = count;
+        }
+        if (count > windowMax) {
+            windowMax = count;
+        }
+    }
     int16_t* data;
     size_t head;
     size_t tail;
     size_t count;
     uint32_t overflows;
     uint32_t underflows;
+    size_t occupancyMin;
+    size_t occupancyMax;
+    size_t windowMin;
+    size_t windowMax;
     mutable portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 };

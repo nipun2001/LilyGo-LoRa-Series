@@ -40,7 +40,7 @@
 * The 2.4G version does not have a power amplifier (PA). The permissible power setting is 13dBm.
 * If it is a version with a built-in PA, do not set the maximum power beyond 3dBm.
 */
-#define CONFIG_RADIO_OUTPUT_POWER   3
+#define CONFIG_RADIO_OUTPUT_POWER   0
 
 const uint16_t SAMPLE_RATE = 16000;
 const uint32_t PLAY_BATCH_SAMPLES = 16;
@@ -71,6 +71,7 @@ bool receivedFirstPacket = false;
 uint32_t packetsReceived = 0;
 uint32_t packetsInvalid = 0;
 uint32_t packetsMissing = 0;
+uint32_t packetsOutOfOrder = 0;
 uint32_t receiveErrors = 0;
 
 int16_t lastPlayedSample = 0;
@@ -82,6 +83,26 @@ uint32_t lastStartReceiveUs = 0;
 uint32_t maxGetLengthUs = 0;
 uint32_t maxReadDataUs = 0;
 uint32_t maxStartReceiveUs = 0;
+
+float rssiSum = 0.0f;
+float snrSum = 0.0f;
+float rssiMin = 1.0e6f;
+float rssiMax = -1.0e6f;
+float snrMin = 1.0e6f;
+float snrMax = -1.0e6f;
+
+bool haveArrival = false;
+uint32_t lastArrivalUs = 0;
+uint32_t lastIatUs = 0;
+uint64_t iatSumUs = 0;
+uint32_t iatCount = 0;
+uint32_t iatMinUs = 0xFFFFFFFFUL;
+uint32_t iatMaxUs = 0;
+int32_t jitterUs = 0;
+
+uint32_t lastStatsPacketsReceived = 0;
+uint32_t lastStatsPacketsMissing = 0;
+uint32_t lastStatsMs = 0;
 
 void IRAM_ATTR setFlag(void)
 {
@@ -163,13 +184,76 @@ void processPacket(size_t packetLength, int state, float packetRssi, float packe
         | ((uint32_t)rxPacket[2] << 16)
         | ((uint32_t)rxPacket[3] << 24);
 
-    if (receivedFirstPacket && sequence != expectedSequence) {
-        packetsMissing += sequence - expectedSequence;
+    if (!receivedFirstPacket) {
+
+        // Establish a baseline from the first valid packet.
+        expectedSequence = sequence + 1;
+        receivedFirstPacket = true;
+
+    } else {
+
+        // Unsigned subtraction handles normal uint32_t wraparound.
+        const uint32_t delta = sequence - expectedSequence;
+
+        if (delta == 0) {
+
+            // Exactly the packet we expected.
+            expectedSequence = sequence + 1;
+
+        } else if (delta < 0x80000000UL) {
+
+            // A forward jump: count the missing sequence numbers.
+            packetsMissing += delta;
+            expectedSequence = sequence + 1;
+
+        } else {
+
+            // Old, duplicate, or out-of-order packet.
+            // Do not move expectedSequence backwards.
+            packetsOutOfOrder++;
+            return;
+        }
     }
 
-    expectedSequence = sequence + 1;
-    receivedFirstPacket = true;
     packetsReceived++;
+
+    rssiSum += packetRssi;
+    snrSum += packetSnr;
+    if (packetRssi < rssiMin) {
+        rssiMin = packetRssi;
+    }
+    if (packetRssi > rssiMax) {
+        rssiMax = packetRssi;
+    }
+    if (packetSnr < snrMin) {
+        snrMin = packetSnr;
+    }
+    if (packetSnr > snrMax) {
+        snrMax = packetSnr;
+    }
+
+    const uint32_t nowUs = micros();
+    if (haveArrival) {
+        const uint32_t iatUs = nowUs - lastArrivalUs;
+        iatSumUs += iatUs;
+        iatCount++;
+        if (iatUs < iatMinUs) {
+            iatMinUs = iatUs;
+        }
+        if (iatUs > iatMaxUs) {
+            iatMaxUs = iatUs;
+        }
+        if (lastIatUs != 0) {
+            int32_t delta = (int32_t)iatUs - (int32_t)lastIatUs;
+            if (delta < 0) {
+                delta = -delta;
+            }
+            jitterUs += (delta - jitterUs) / 16;
+        }
+        lastIatUs = iatUs;
+    }
+    lastArrivalUs = nowUs;
+    haveArrival = true;
 
     const size_t sampleCount = (packetLength - PACKET_HEADER_SIZE) / sizeof(int16_t);
     for (size_t i = 0; i < sampleCount; i++) {
@@ -191,6 +275,13 @@ void radioReceiveTask(void* /*pv*/)
 
         uint32_t t0 = micros();
         const size_t packetLength = radio.getPacketLength();
+
+        if (packetLength != PACKET_SIZE || packetLength > sizeof(rxPacket)) {
+            packetsInvalid++;
+            radio.startReceive();
+            continue;
+        }
+
         lastGetLengthUs = micros() - t0;
         if (lastGetLengthUs > maxGetLengthUs) {
             maxGetLengthUs = lastGetLengthUs;
@@ -226,14 +317,62 @@ void radioReceiveTask(void* /*pv*/)
 
 void printStats()
 {
+    const uint32_t nowMs = millis();
+    const uint32_t elapsedMs = (lastStatsMs == 0) ? STATS_PERIOD_MS : (nowMs - lastStatsMs);
+    const uint32_t rxDelta = packetsReceived - lastStatsPacketsReceived;
+    const uint32_t missDelta = packetsMissing - lastStatsPacketsMissing;
+    const uint32_t offeredDelta = rxDelta + missDelta;
+    const uint32_t offeredTotal = packetsReceived + packetsMissing;
+    const float pdrWindow = (offeredDelta == 0) ? 100.0f : (100.0f * (float)rxDelta / (float)offeredDelta);
+    const float pdrTotal = (offeredTotal == 0) ? 100.0f : (100.0f * (float)packetsReceived / (float)offeredTotal);
+    const size_t payloadBytes = PACKET_SIZE - PACKET_HEADER_SIZE;
+    const float kbps = (elapsedMs == 0) ? 0.0f : (8.0f * (float)rxDelta * (float)payloadBytes / (float)elapsedMs);
+    const float rssiAvg = (packetsReceived == 0) ? 0.0f : (rssiSum / (float)packetsReceived);
+    const float snrAvg = (packetsReceived == 0) ? 0.0f : (snrSum / (float)packetsReceived);
+    const uint32_t iatAvgUs = (iatCount == 0) ? 0 : (uint32_t)(iatSumUs / iatCount);
+
     Serial.print(F("[RX] packets="));
     Serial.print(packetsReceived);
     Serial.print(F(" missing="));
     Serial.print(packetsMissing);
-    // Serial.print(F(" invalid="));
-    // Serial.print(packetsInvalid);
-    // Serial.print(F(" err="));
-    // Serial.print(receiveErrors);
+    Serial.print(F(" outOfOrder="));
+    Serial.print(packetsOutOfOrder);
+    Serial.print(F(" pdr%="));
+    Serial.print(pdrWindow, 2);
+    Serial.print('/');
+    Serial.print(pdrTotal, 2);
+    Serial.print(F(" kbps="));
+    Serial.print(kbps, 2);
+    Serial.print(F(" rssi="));
+    if (packetsReceived == 0) {
+        Serial.print(F("n/a"));
+    } else {
+        Serial.print(rssiAvg, 1);
+        Serial.print('/');
+        Serial.print(rssiMin, 1);
+        Serial.print('/');
+        Serial.print(rssiMax, 1);
+    }
+    Serial.print(F(" snr="));
+    if (packetsReceived == 0) {
+        Serial.print(F("n/a"));
+    } else {
+        Serial.print(snrAvg, 1);
+        Serial.print('/');
+        Serial.print(snrMin, 1);
+        Serial.print('/');
+        Serial.print(snrMax, 1);
+    }
+    Serial.print(F(" iatUs="));
+    Serial.print(lastIatUs);
+    Serial.print('/');
+    Serial.print(iatAvgUs);
+    Serial.print('/');
+    Serial.print(iatMinUs == 0xFFFFFFFFUL ? 0 : iatMinUs);
+    Serial.print('/');
+    Serial.print(iatMaxUs);
+    Serial.print(F(" jitterUs="));
+    Serial.print(jitterUs);
     Serial.print(F(" played="));
     Serial.print(samplesPlayed);
     Serial.print(F(" last="));
@@ -242,9 +381,15 @@ void printStats()
     Serial.print(pcmBuffer.available());
     Serial.print('/');
     Serial.print(pcmBuffer.capacity);
-    Serial.print(F(" ("));
-    Serial.print(pcmBuffer.occupancyPercent());
-    Serial.print(F("%) ovf="));
+    Serial.print(F(" min="));
+    Serial.print(pcmBuffer.windowMinOccupancy());
+    Serial.print(F(" max="));
+    Serial.print(pcmBuffer.windowMaxOccupancy());
+    Serial.print(F(" (life "));
+    Serial.print(pcmBuffer.minOccupancy());
+    Serial.print('/');
+    Serial.print(pcmBuffer.maxOccupancy());
+    Serial.print(F(") ovf="));
     Serial.print(pcmBuffer.overflowCount());
     Serial.print(F(" und="));
     Serial.print(pcmBuffer.underflowCount());
@@ -260,11 +405,46 @@ void printStats()
     Serial.print(lastStartReceiveUs);
     Serial.print('/');
     Serial.println(maxStartReceiveUs);
+
+    lastStatsPacketsReceived = packetsReceived;
+    lastStatsPacketsMissing = packetsMissing;
+    lastStatsMs = nowMs;
+    pcmBuffer.resetOccupancyWindow();
+}
+
+void printConfiguration()
+{
+    Serial.println(F("[CONFIG] role=RX"));
+#if defined(USE_FLRC)
+    Serial.print(F("[CONFIG] mode=FLRC frequencyMHz="));
+    Serial.print(CONFIG_RADIO_FREQ, 1);
+    Serial.print(F(" bitrateKbps="));
+    Serial.print(CONFIG_FLRC_BIT_RATE);
+    Serial.println(F(" codingRate=2/3 preambleSymbols=16"));
+#else
+    Serial.print(F("[CONFIG] mode=LoRa frequencyMHz="));
+    Serial.print(CONFIG_RADIO_FREQ, 1);
+    Serial.print(F(" bandwidthKHz=1625 spreadingFactor=5 codingRate=4/5"));
+    Serial.println(F(" preambleSymbols=12 syncWord=private"));
+#endif
+    Serial.print(F("[CONFIG] configuredPowerDbm="));
+    Serial.print(CONFIG_RADIO_OUTPUT_POWER);
+    Serial.print(F(" sampleRateHz="));
+    Serial.print(SAMPLE_RATE);
+    Serial.print(F(" packetBytes="));
+    Serial.print(PACKET_SIZE);
+    Serial.print(F(" samplesPerPacket="));
+    Serial.print(SAMPLES_PER_PACKET);
+    Serial.print(F(" pcmBufferSamples="));
+    Serial.print(PCM_BUFFER_SAMPLES);
+    Serial.print(F(" playoutPrerollSamples="));
+    Serial.println(PLAYOUT_PREROLL_SAMPLES);
 }
 
 void setup()
 {
     Serial.begin(115200);
+    delay(1500);   // adding delay so we do not miss any log statements, by giving time for the serial monitor to start
     pinMode(BOARD_LED, OUTPUT);
     SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
 
@@ -283,9 +463,9 @@ void setup()
 #else
     ConfigLoRa_t config;
     config.frequency = CONFIG_RADIO_FREQ;
-    config.bandwidth = 812.5;
+    config.bandwidth = 1625;  //  Bandwidth: 203.125 kHz, 406.25 kHz, 812.5 kHz, 1625 kHz
     config.spreadingFactor = 5;
-    config.codingRate = 7;
+    config.codingRate = 5;     //  Coding rates: 4/5, 4/6, 4/7, 4/8, 4/5 LI (requires SF5–SF10) 
     config.syncWord = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;
     config.power = CONFIG_RADIO_OUTPUT_POWER;
     config.preambleLength = 12;
@@ -318,6 +498,7 @@ void setup()
     }
 #endif
 
+    printConfiguration();
     Serial.print(F("[SX1280PA] Starting to listen, expecting "));
     Serial.print(PACKET_SIZE);
     Serial.println(F(" byte packets"));
@@ -340,10 +521,10 @@ void setup()
 
 void loop()
 {
-    static uint32_t lastStatsMs = 0;
+    static uint32_t lastPrintMs = 0;
     const uint32_t now = millis();
-    if (now - lastStatsMs >= STATS_PERIOD_MS) {
-        lastStatsMs = now;
+    if (now - lastPrintMs >= STATS_PERIOD_MS) {
+        lastPrintMs = now;
         printStats();
     }
 }
