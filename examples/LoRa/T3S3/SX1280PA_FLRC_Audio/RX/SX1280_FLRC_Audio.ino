@@ -2,11 +2,12 @@
   RX pipeline:
     1) DIO interrupt only sets a flag
     2) Radio task reads the packet, validates it, and writes PCM into a ring buffer
-    3) A 16 kHz consumer drains that buffer (stand-in for I2S DMA to a DAC)
+    3) I2S master plays 16 kHz stereo (mono duplicated to L/R) to a DAC
 */
 
 #include <RadioLib.h>
 #include "PcmRingBuffer.h"
+#include "I2sLink.h"
 
 #define I2C_SDA                     18
 #define I2C_SCL                     17
@@ -32,8 +33,18 @@
 #define CONFIG_RADIO_FREQ           2400.0
 #define CONFIG_FLRC_BIT_RATE        1300
 
-#define USE_FLRC
+// #define USE_FLRC
 // Comment out USE_FLRC to test with LoRa instead.
+
+const uint8_t CONFIG_FLRC_CODING_RATE = 2;
+const uint16_t CONFIG_FLRC_PREAMBLE_BITS = 16;
+const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_1_0;
+
+const float CONFIG_LORA_BANDWIDTH_KHZ = 1625;
+const uint8_t CONFIG_LORA_SPREADING_FACTOR = 5;
+const uint8_t CONFIG_LORA_CODING_RATE = 5;
+const uint8_t CONFIG_LORA_SYNC_WORD = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;
+const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 12;
 
 /*
 * Important: SX1280 PA Version
@@ -42,9 +53,7 @@
 */
 #define CONFIG_RADIO_OUTPUT_POWER   0
 
-const uint16_t SAMPLE_RATE = 16000;
-const uint32_t PLAY_BATCH_SAMPLES = 16;
-const uint32_t PLAY_BATCH_PERIOD_US = 1000;
+const uint16_t SAMPLE_RATE = 8000;
 const size_t PACKET_HEADER_SIZE = 4;
 
 #if defined(USE_FLRC)
@@ -54,7 +63,7 @@ const size_t SAMPLES_PER_PACKET = 120;
 #endif
 
 const size_t PACKET_SIZE = PACKET_HEADER_SIZE + SAMPLES_PER_PACKET * sizeof(int16_t);
-const size_t PLAYOUT_PREROLL_SAMPLES = SAMPLES_PER_PACKET * 3;
+const size_t PLAYOUT_PREROLL_SAMPLES = SAMPLES_PER_PACKET * 16;
 const size_t PCM_BUFFER_SAMPLES = 2048;
 const uint32_t STATS_PERIOD_MS = 1000;
 
@@ -113,39 +122,28 @@ void IRAM_ATTR setFlag(void)
     }
 }
 
-void audioConsumeTask(void* /*pv*/)
+void audioPlayTask(void* /*pv*/)
 {
+    int16_t stereo[I2S_LINK_DMA_LEN * 2];
+
     while (pcmBuffer.available() < PLAYOUT_PREROLL_SAMPLES) {
         vTaskDelay(1);
     }
-
-    uint32_t nextBatchUs = micros();
+    i2sLinkStart();
 
     while (true) {
-        uint32_t now = micros();
-        int batches = 0;
-
-        while ((int32_t)(now - nextBatchUs) >= 0) {
-            for (uint32_t i = 0; i < PLAY_BATCH_SAMPLES; i++) {
-                int16_t sample = 0;
-                if (pcmBuffer.pop(&sample)) {
-                    lastPlayedSample = sample;
-                    samplesPlayed++;
-                }
+        for (size_t i = 0; i < I2S_LINK_DMA_LEN; i++) {
+            int16_t sample = lastPlayedSample;
+            if (pcmBuffer.pop(&sample)) {
+                lastPlayedSample = sample;
+                samplesPlayed++;
             }
-            nextBatchUs += PLAY_BATCH_PERIOD_US;
-            batches++;
-            if (batches >= 8) {
-                break;
-            }
-            now = micros();
+            stereo[i * 2] = lastPlayedSample;
+            stereo[i * 2 + 1] = lastPlayedSample;
         }
 
-        if ((int32_t)(now - nextBatchUs) > 10000) {
-            nextBatchUs = now;
-        }
-
-        vTaskDelay(1);
+        size_t bytesWritten = 0;
+        i2s_write(I2S_LINK_PORT, stereo, sizeof(stereo), &bytesWritten, portMAX_DELAY);
     }
 }
 
@@ -153,29 +151,14 @@ void processPacket(size_t packetLength, int state, float packetRssi, float packe
 {
     if (state != RADIOLIB_ERR_NONE) {
         receiveErrors++;
-        Serial.print(F("[RX] Receive error="));
+        Serial.print(F("\nreceive Error Code:"));
         Serial.print(state);
-        Serial.print(F(" bytes="));
-        Serial.print(packetLength);
-        Serial.print(F(" RSSI="));
-        Serial.print(packetRssi);
-        Serial.print(F(" dBm SNR="));
-        Serial.print(packetSnr);
-        Serial.println(F(" dB"));
+        Serial.print(F("\n"));
         return;
     }
 
     if (packetLength != PACKET_SIZE || (packetLength - PACKET_HEADER_SIZE) % 2 != 0) {
         packetsInvalid++;
-        Serial.print(F("[RX] Invalid packet length="));
-        Serial.print(packetLength);
-        Serial.print(F(" expected="));
-        Serial.print(PACKET_SIZE);
-        Serial.print(F(" RSSI="));
-        Serial.print(packetRssi);
-        Serial.print(F(" dBm SNR="));
-        Serial.print(packetSnr);
-        Serial.println(F(" dB"));
         return;
     }
 
@@ -256,12 +239,10 @@ void processPacket(size_t packetLength, int state, float packetRssi, float packe
     haveArrival = true;
 
     const size_t sampleCount = (packetLength - PACKET_HEADER_SIZE) / sizeof(int16_t);
-    for (size_t i = 0; i < sampleCount; i++) {
-        const size_t offset = PACKET_HEADER_SIZE + i * sizeof(int16_t);
-        const int16_t sample = (int16_t)((uint16_t)rxPacket[offset]
-            | ((uint16_t)rxPacket[offset + 1] << 8));
-        pcmBuffer.push(sample);
-    }
+    pcmBuffer.pushN(
+        reinterpret_cast<const int16_t*>(&rxPacket[PACKET_HEADER_SIZE]),
+        sampleCount
+    );
 }
 
 void radioReceiveTask(void* /*pv*/)
@@ -274,28 +255,16 @@ void radioReceiveTask(void* /*pv*/)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         uint32_t t0 = micros();
-        const size_t packetLength = radio.getPacketLength();
-
-        if (packetLength != PACKET_SIZE || packetLength > sizeof(rxPacket)) {
-            packetsInvalid++;
-            radio.startReceive();
-            continue;
-        }
-
-        lastGetLengthUs = micros() - t0;
-        if (lastGetLengthUs > maxGetLengthUs) {
-            maxGetLengthUs = lastGetLengthUs;
-        }
-
-        t0 = micros();
-        const int state = radio.readData(rxPacket, sizeof(rxPacket));
+        const int state = radio.readData(rxPacket, PACKET_SIZE);
         lastReadDataUs = micros() - t0;
         if (lastReadDataUs > maxReadDataUs) {
             maxReadDataUs = lastReadDataUs;
         }
 
-        const float packetRssi = radio.getRSSI();
-        const float packetSnr = radio.getSNR();
+        // Packet status is cleared once RX is rearmed, so read it first.
+        // FLRC has no SNR register, so getSNR() stays 0 in that mode.
+        const float packetRssi = (state == RADIOLIB_ERR_NONE) ? radio.getRSSI(true) : 0.0f;
+        const float packetSnr = (state == RADIOLIB_ERR_NONE) ? radio.getSNR() : 0.0f;
 
         t0 = micros();
         const int rxState = radio.startReceive();
@@ -306,12 +275,10 @@ void radioReceiveTask(void* /*pv*/)
 
         if (rxState != RADIOLIB_ERR_NONE) {
             receiveErrors++;
-            Serial.print(F("[RX] Restart receive failed, code="));
-            Serial.println(rxState);
             continue;
         }
 
-        processPacket(packetLength, state, packetRssi, packetSnr);
+        processPacket(PACKET_SIZE, state, packetRssi, packetSnr);
     }
 }
 
@@ -337,6 +304,10 @@ void printStats()
     Serial.print(packetsMissing);
     Serial.print(F(" outOfOrder="));
     Serial.print(packetsOutOfOrder);
+    Serial.print(F(" err="));
+    Serial.print(receiveErrors);
+    Serial.print(F(" invalid="));
+    Serial.print(packetsInvalid);
     Serial.print(F(" pdr%="));
     Serial.print(pdrWindow, 2);
     Serial.print('/');
@@ -420,12 +391,31 @@ void printConfiguration()
     Serial.print(CONFIG_RADIO_FREQ, 1);
     Serial.print(F(" bitrateKbps="));
     Serial.print(CONFIG_FLRC_BIT_RATE);
-    Serial.println(F(" codingRate=2/3 preambleSymbols=16"));
+    Serial.print(F(" codingRate="));
+    switch (CONFIG_FLRC_CODING_RATE) {
+        case 2: Serial.print(F("1/2")); break;
+        case 3: Serial.print(F("3/4")); break;
+        case 4: Serial.print(F("uncoded")); break;
+        default:
+            Serial.print(F("code "));
+            Serial.print(CONFIG_FLRC_CODING_RATE);
+            break;
+    }
+    Serial.print(F(" preambleBits="));
+    Serial.println(CONFIG_FLRC_PREAMBLE_BITS);
 #else
     Serial.print(F("[CONFIG] mode=LoRa frequencyMHz="));
     Serial.print(CONFIG_RADIO_FREQ, 1);
-    Serial.print(F(" bandwidthKHz=1625 spreadingFactor=5 codingRate=4/5"));
-    Serial.println(F(" preambleSymbols=12 syncWord=private"));
+    Serial.print(F(" bandwidthKHz="));
+    Serial.print(CONFIG_LORA_BANDWIDTH_KHZ, 1);
+    Serial.print(F(" spreadingFactor="));
+    Serial.print(CONFIG_LORA_SPREADING_FACTOR);
+    Serial.print(F(" codingRate=4/"));
+    Serial.print(CONFIG_LORA_CODING_RATE);
+    Serial.print(F(" preambleSymbols="));
+    Serial.print(CONFIG_LORA_PREAMBLE_SYMBOLS);
+    Serial.print(F(" syncWord="));
+    Serial.println(CONFIG_LORA_SYNC_WORD == RADIOLIB_SX128X_SYNC_WORD_PRIVATE ? F("private") : F("custom"));
 #endif
     Serial.print(F("[CONFIG] configuredPowerDbm="));
     Serial.print(CONFIG_RADIO_OUTPUT_POWER);
@@ -438,7 +428,13 @@ void printConfiguration()
     Serial.print(F(" pcmBufferSamples="));
     Serial.print(PCM_BUFFER_SAMPLES);
     Serial.print(F(" playoutPrerollSamples="));
-    Serial.println(PLAYOUT_PREROLL_SAMPLES);
+    Serial.print(PLAYOUT_PREROLL_SAMPLES);
+    Serial.print(F(" i2s=masterTx bck="));
+    Serial.print(I2S_LINK_BCK_PIN);
+    Serial.print(F(" ws="));
+    Serial.print(I2S_LINK_WS_PIN);
+    Serial.print(F(" dout="));
+    Serial.println(I2S_LINK_SD_PIN);
 }
 
 void setup()
@@ -452,24 +448,24 @@ void setup()
     int state;
 #if defined(USE_FLRC)
     ConfigFLRC_t config;
-    config.frequency = CONFIG_RADIO_FREQ;
-    config.bitRate = CONFIG_FLRC_BIT_RATE;
-    config.codingRate = RADIOLIB_FLRC_CR_2_3;
-    config.power = CONFIG_RADIO_OUTPUT_POWER;
-    config.preambleLength = 16;
-    config.dataShaping = RADIOLIB_SHAPING_1_0;
-    state = radio.beginFLRC(config);
+    config.frequency = CONFIG_RADIO_FREQ;                  // RF carrier frequency in MHz.
+    config.bitRate = CONFIG_FLRC_BIT_RATE;                 // FLRC data rate in kbps.
+    config.codingRate = CONFIG_FLRC_CODING_RATE;            // SX1280 API: 2=CR 1/2, 3=CR 3/4, 4=uncoded. Not RADIOLIB_FLRC_CR_*.
+    config.power = CONFIG_RADIO_OUTPUT_POWER;              // Transmit output power in dBm.
+    config.preambleLength = CONFIG_FLRC_PREAMBLE_BITS;      // FLRC preamble length in bits, used by the receiver to detect the packet.
+    config.dataShaping = CONFIG_FLRC_DATA_SHAPING;           // Gaussian pulse shaping (BT = 1.0) to limit the signal's bandwidth.
+    state = radio.beginFLRC(config);                        // Apply the FLRC settings and initialize the radio; returns a status code.
     Serial.println(F("Running FLRC mode"));
 #else
     ConfigLoRa_t config;
-    config.frequency = CONFIG_RADIO_FREQ;
-    config.bandwidth = 1625;  //  Bandwidth: 203.125 kHz, 406.25 kHz, 812.5 kHz, 1625 kHz
-    config.spreadingFactor = 5;
-    config.codingRate = 5;     //  Coding rates: 4/5, 4/6, 4/7, 4/8, 4/5 LI (requires SF5–SF10) 
-    config.syncWord = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;
-    config.power = CONFIG_RADIO_OUTPUT_POWER;
-    config.preambleLength = 12;
-    state = radio.begin(config);
+    config.frequency = CONFIG_RADIO_FREQ;                  // RF carrier frequency in MHz.
+    config.bandwidth = CONFIG_LORA_BANDWIDTH_KHZ;           // LoRa channel bandwidth in kHz; wider bandwidth generally allows higher data rates.
+    config.spreadingFactor = CONFIG_LORA_SPREADING_FACTOR;  // LoRa spreading factor; higher SF trades data rate for sensitivity/range.
+    config.codingRate = CONFIG_LORA_CODING_RATE;             // LoRa coding-rate denominator; 5 selects 4/5 forward-error correction.
+    config.syncWord = CONFIG_LORA_SYNC_WORD;                 // Private LoRa sync word; helps distinguish networks, but is not encryption.
+    config.power = CONFIG_RADIO_OUTPUT_POWER;              // Transmit output power in dBm.
+    config.preambleLength = CONFIG_LORA_PREAMBLE_SYMBOLS;   // LoRa preamble length in symbols, used by the receiver to detect the packet.
+    state = radio.begin(config);                            // Apply the LoRa settings and initialize the radio; returns a status code.
     Serial.println(F("Running LoRa mode"));
 #endif
 
@@ -503,7 +499,15 @@ void setup()
     Serial.print(PACKET_SIZE);
     Serial.println(F(" byte packets"));
 
-    xTaskCreatePinnedToCore(audioConsumeTask, "pcmOut", 4096, NULL, 2, NULL, 0);
+    if (!i2sLinkBeginMasterTx(SAMPLE_RATE)) {
+        Serial.println(F("[I2S] master TX init failed"));
+        while (true) {
+            delay(10);
+        }
+    }
+    Serial.println(F("[I2S] master TX armed, clocks start after preroll"));
+
+    xTaskCreatePinnedToCore(audioPlayTask, "pcmOut", 4096, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(radioReceiveTask, "radioRx", 4096, NULL, 3, &radioTaskHandle, 1);
     radioReady = true;
 

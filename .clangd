@@ -1,12 +1,28 @@
 If:
+  PathMatch: examples/BL/.*
+CompileFlags:
+  CompilationDatabase: .
+  Add:
+    - -xc++
+    - -std=gnu++11
+    - -Wno-unknown-warning-option
+    - -ferror-limit=0
+    - -I/Users/nipun/Desktop/Master Thesis/LilyGo-LoRa-Series/.pio/libdeps/ESP32_A2DP_SINK/ESP32-A2DP/src
+    - -I/Users/nipun/Desktop/Master Thesis/LilyGo-LoRa-Series/.pio/libdeps/ESP32_A2DP_SINK/audio-tools/src
+
+---
+
+If:
   PathMatch: .*\.ino
 CompileFlags:
   Add: [-xc++, -std=gnu++11]
 
 ---
 
+If:
+  PathExclude: examples/BL/.*
 CompileFlags:
-  CompilationDatabase: .pio/build/T3_S3_V1_2_SX1280_PA
+  CompilationDatabase: .
   Add:
     - -Wno-unknown-warning-option
     - -ferror-limit=0

@@ -88,6 +88,18 @@ public:
         return got;
     }
 
+    size_t pushN(const int16_t* src, size_t n)
+    {
+        size_t put = 0;
+        while (put < n) {
+            if (!push(src[put])) {
+                break;
+            }
+            put++;
+        }
+        return put;
+    }
+
     uint32_t overflowCount() const
     {
         portENTER_CRITICAL(&mux);

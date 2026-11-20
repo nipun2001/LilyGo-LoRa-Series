@@ -13,5 +13,5 @@ build
 LilyGoLoRaBoard
 record.*
 data
-logs.txt
+logs
 # *.zip
