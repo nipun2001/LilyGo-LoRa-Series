@@ -40,29 +40,25 @@
 #define RADIO_TX_PIN                10
 #define BOARD_VARIANT_NAME          "T3-S3-SX1280PA"
 
-#define CONFIG_RADIO_FREQ           2400.0
-#define CONFIG_FLRC_BIT_RATE        1300
+#define CONFIG_RADIO_FREQ           2480.0  // RF carrier frequency in MHz. Supported range: 2400-2500 MHz.
+#define CONFIG_FLRC_BIT_RATE        1300     // FLRC data rate in kbps. Supported values: 260, 325, 520, 650, 1000, or 1300.
 
+// ****Comment out 'USE_FLRC' to test with LoRa instead****     
 // #define USE_FLRC
-// Comment out USE_FLRC to test with LoRa instead.
 
-const uint8_t CONFIG_FLRC_CODING_RATE = 2;
-const uint16_t CONFIG_FLRC_PREAMBLE_BITS = 16;
-const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_1_0;
-const float CONFIG_LORA_BANDWIDTH_KHZ = 1625;
-const uint8_t CONFIG_LORA_SPREADING_FACTOR = 5;
-const uint8_t CONFIG_LORA_CODING_RATE = 5;
-const uint8_t CONFIG_LORA_SYNC_WORD = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;
-const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 12;
+const uint8_t CONFIG_FLRC_CODING_RATE = 3;  // FLRC coding rate: 2-4 (2=1/2, 3=3/4, 4=uncoded).
+const uint16_t CONFIG_FLRC_PREAMBLE_BITS = 16;  // FLRC preamble length in bits: 4-32, in multiples of 4.
+const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_1_0;  // FLRC shaping: RADIOLIB_SHAPING_NONE, RADIOLIB_SHAPING_0_5, or RADIOLIB_SHAPING_1_0.
 
-/*
-* Important: SX1280 PA Version
-* The 2.4G version does not have a power amplifier (PA). The permissible power setting is 13dBm.
-* If it is a version with a built-in PA, do not set the maximum power beyond 3dBm.
-*/
-#define CONFIG_RADIO_OUTPUT_POWER   0           // MAX 3dBM for PA version
+const float CONFIG_LORA_BANDWIDTH_KHZ = 1625;  // LoRa bandwidth in kHz: 203.125, 406.25, 812.5, or 1625.
+const uint8_t CONFIG_LORA_SPREADING_FACTOR = 5;  // LoRa spreading factor: 5-12.
+const uint8_t CONFIG_LORA_CODING_RATE = 5;  // LoRa coding-rate denominator: 4-8 (coding rates 4/4 through 4/8).
+const uint8_t CONFIG_LORA_SYNC_WORD = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;  // LoRa sync word byte: 0x00-0xFF; 0x12 is private.
+const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 12;  // LoRa preamble length in symbols: 2-65534, even values only.
 
-const uint16_t SAMPLE_RATE = 8000;
+#define CONFIG_RADIO_OUTPUT_POWER   0  // SX1280 range: -18 to 13 dBm; do not exceed 3 dBm on the PA board.
+
+const uint16_t SAMPLE_RATE = 16000;
 const size_t PACKET_HEADER_SIZE = 4;
 
 #if defined(USE_FLRC)
@@ -290,9 +286,10 @@ void radioTransmitTask(void* /*pv*/)
         if (lastFinishTransmitUs > maxFinishTransmitUs) {
             maxFinishTransmitUs = lastFinishTransmitUs;
         }
-
+        // Pacing logic
         nextStartUs += PACKET_PERIOD_US;
-        waitForSamples();        nextStartUs = nextFutureSlot(nextStartUs, micros());
+        waitForSamples();        
+        nextStartUs = nextFutureSlot(nextStartUs, micros());
         waitUntilUs(nextStartUs);
 
         const uint32_t startedUs = micros();
@@ -430,23 +427,23 @@ void setup()
     int state;
 #if defined(USE_FLRC)
     ConfigFLRC_t config;
-    config.frequency = CONFIG_RADIO_FREQ;                  // RF carrier frequency in MHz.
-    config.bitRate = CONFIG_FLRC_BIT_RATE;                 // FLRC data rate in kbps.
-    config.codingRate = CONFIG_FLRC_CODING_RATE;            // SX1280 API: 2=CR 1/2, 3=CR 3/4, 4=uncoded. Not RADIOLIB_FLRC_CR_*.
-    config.power = CONFIG_RADIO_OUTPUT_POWER;              // Transmit output power in dBm.
-    config.preambleLength = CONFIG_FLRC_PREAMBLE_BITS;      // FLRC preamble length in bits, used by the receiver to detect the packet.
-    config.dataShaping = CONFIG_FLRC_DATA_SHAPING;           // Gaussian pulse shaping (BT = 1.0) to limit the signal's bandwidth.
+    config.frequency = CONFIG_RADIO_FREQ;
+    config.bitRate = CONFIG_FLRC_BIT_RATE;
+    config.codingRate = CONFIG_FLRC_CODING_RATE;
+    config.power = CONFIG_RADIO_OUTPUT_POWER;
+    config.preambleLength = CONFIG_FLRC_PREAMBLE_BITS;
+    config.dataShaping = CONFIG_FLRC_DATA_SHAPING;
     state = radio.beginFLRC(config);                        // Apply the FLRC settings and initialize the radio; returns a status code.
     Serial.println(F("Running FLRC mode"));
 #else
     ConfigLoRa_t config;
-    config.frequency = CONFIG_RADIO_FREQ;                  // RF carrier frequency in MHz.
-    config.bandwidth = CONFIG_LORA_BANDWIDTH_KHZ;           // LoRa channel bandwidth in kHz; wider bandwidth generally allows higher data rates.
-    config.spreadingFactor = CONFIG_LORA_SPREADING_FACTOR;  // LoRa spreading factor; higher SF trades data rate for sensitivity/range.
-    config.codingRate = CONFIG_LORA_CODING_RATE;             // LoRa coding-rate denominator; 5 selects 4/5 forward-error correction.
-    config.syncWord = CONFIG_LORA_SYNC_WORD;                 // Private LoRa sync word; helps distinguish networks, but is not encryption.
-    config.power = CONFIG_RADIO_OUTPUT_POWER;              // Transmit output power in dBm.
-    config.preambleLength = CONFIG_LORA_PREAMBLE_SYMBOLS;   // LoRa preamble length in symbols, used by the receiver to detect the packet.
+    config.frequency = CONFIG_RADIO_FREQ;
+    config.bandwidth = CONFIG_LORA_BANDWIDTH_KHZ;
+    config.spreadingFactor = CONFIG_LORA_SPREADING_FACTOR;
+    config.codingRate = CONFIG_LORA_CODING_RATE;
+    config.syncWord = CONFIG_LORA_SYNC_WORD;
+    config.power = CONFIG_RADIO_OUTPUT_POWER;
+    config.preambleLength = CONFIG_LORA_PREAMBLE_SYMBOLS;
     state = radio.begin(config);                            // Apply the LoRa settings and initialize the radio; returns a status code.
     Serial.println(F("Running LoRa mode"));
 #endif
