@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <string.h>
 
 // SPSC PCM ring buffer. Producer and consumer may run on different tasks.
 class PcmRingBuffer {
@@ -76,27 +77,34 @@ public:
         return true;
     }
 
+    // One lock for the whole copy. Per-sample locking stalls the radio task
+    // while I2S is filling the other side of the buffer.
     size_t popN(int16_t* dest, size_t n)
     {
-        size_t got = 0;
-        while (got < n) {
-            if (!pop(&dest[got])) {
-                break;
-            }
-            got++;
+        portENTER_CRITICAL(&mux);
+        size_t got = (n < count) ? n : count;
+        if (got < n) {
+            underflows += (uint32_t)(n - got);
         }
+        copyOutLocked(dest, got);
+        portEXIT_CRITICAL(&mux);
         return got;
     }
 
     size_t pushN(const int16_t* src, size_t n)
     {
-        size_t put = 0;
-        while (put < n) {
-            if (!push(src[put])) {
-                break;
-            }
-            put++;
+        portENTER_CRITICAL(&mux);
+        size_t space = capacity - count;
+        size_t put = (n < space) ? n : space;
+        // Keep L/R pairs intact when a stereo chunk does not fit.
+        if (put < n && (put & 1U)) {
+            put--;
         }
+        if (put < n) {
+            overflows += (uint32_t)(n - put);
+        }
+        copyInLocked(src, put);
+        portEXIT_CRITICAL(&mux);
         return put;
     }
 
@@ -159,6 +167,36 @@ public:
     const size_t capacity;
 
 private:
+    void copyOutLocked(int16_t* dest, size_t n)
+    {
+        if (n == 0) {
+            return;
+        }
+        const size_t first = ((tail + n) <= capacity) ? n : (capacity - tail);
+        memcpy(dest, data + tail, first * sizeof(int16_t));
+        if (first < n) {
+            memcpy(dest + first, data, (n - first) * sizeof(int16_t));
+        }
+        tail = (tail + n) % capacity;
+        count -= n;
+        noteOccupancyLocked();
+    }
+
+    void copyInLocked(const int16_t* src, size_t n)
+    {
+        if (n == 0) {
+            return;
+        }
+        const size_t first = ((head + n) <= capacity) ? n : (capacity - head);
+        memcpy(data + head, src, first * sizeof(int16_t));
+        if (first < n) {
+            memcpy(data, src + first, (n - first) * sizeof(int16_t));
+        }
+        head = (head + n) % capacity;
+        count += n;
+        noteOccupancyLocked();
+    }
+
     void noteOccupancyLocked()
     {
         if (count < occupancyMin) {

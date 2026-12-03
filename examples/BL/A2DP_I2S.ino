@@ -19,7 +19,7 @@
 const int PIN_BCK = 25;
 const int PIN_WS = 33;
 const int PIN_DATA = 32;
-const uint16_t SAMPLE_RATE = 8000;
+const uint16_t SAMPLE_RATE = 22050;
 // Stereo on the wire. TX keeps the left channel for the radio.
 AudioInfo info(SAMPLE_RATE, 2, 16);
 I2SStream i2s;

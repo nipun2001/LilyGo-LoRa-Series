@@ -1,8 +1,13 @@
 /*
   TX pipeline:
-    1) PCM source writes 16 kHz mono into a ring buffer
-    2) Radio task pulls a packet's worth of samples when the SX1280 is idle
-    3) Packet = 4-byte sequence number + PCM samples
+    1) I2S slave captures stereo PCM into a ring buffer (core 0)
+    2) Radio task on core 1 sends one fixed-length FLRC packet per chunk
+    3) Packet = 4-byte sequence number + interleaved int16 L/R samples
+
+  FLRC uses the OpenFLRC fast path (FlrcLink): one 18 MHz SPI burst and no
+  per-packet RadioLib setup. Packets go out as soon as the previous one has
+  finished and a full chunk is buffered. That interval is the audio chunk
+  time, which at 22.05 kHz stereo is about 1.36 ms.
 
   USE_I2S_INPUT 0: local 440 Hz sine (no ESP32, isolates the radio/RX path)
   USE_I2S_INPUT 1: I2S slave from the ESP32
@@ -12,6 +17,7 @@
 #include <string.h>
 #include <RadioLib.h>
 #include "PcmRingBuffer.h"
+#include "FlrcLink.h"
 
 #define USE_I2S_INPUT 1
 
@@ -43,41 +49,48 @@
 #define CONFIG_RADIO_FREQ           2480.0  // RF carrier frequency in MHz. Supported range: 2400-2500 MHz.
 #define CONFIG_FLRC_BIT_RATE        1300     // FLRC data rate in kbps. Supported values: 260, 325, 520, 650, 1000, or 1300.
 
-// ****Comment out 'USE_FLRC' to test with LoRa instead****     
-// #define USE_FLRC
+// Comment out USE_FLRC to build the SX1280 LoRa path instead.
+#define USE_FLRC
 
-const uint8_t CONFIG_FLRC_CODING_RATE = 3;  // FLRC coding rate: 2-4 (2=1/2, 3=3/4, 4=uncoded).
+const uint8_t CONFIG_FLRC_CODING_RATE = 4;  // FLRC coding rate: 2-4 (2=1/2, 3=3/4, 4=uncoded). OpenFLRC runs uncoded.
 const uint16_t CONFIG_FLRC_PREAMBLE_BITS = 16;  // FLRC preamble length in bits: 4-32, in multiples of 4.
-const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_1_0;  // FLRC shaping: RADIOLIB_SHAPING_NONE, RADIOLIB_SHAPING_0_5, or RADIOLIB_SHAPING_1_0.
+const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_0_5;  // FLRC shaping: RADIOLIB_SHAPING_NONE, RADIOLIB_SHAPING_0_5, or RADIOLIB_SHAPING_1_0.
 
 const float CONFIG_LORA_BANDWIDTH_KHZ = 1625;  // LoRa bandwidth in kHz: 203.125, 406.25, 812.5, or 1625.
 const uint8_t CONFIG_LORA_SPREADING_FACTOR = 5;  // LoRa spreading factor: 5-12.
-const uint8_t CONFIG_LORA_CODING_RATE = 5;  // LoRa coding-rate denominator: 4-8 (coding rates 4/4 through 4/8).
+const uint8_t CONFIG_LORA_CODING_RATE = 4;  // LoRa coding-rate denominator: 4-8 (coding rates 4/4 through 4/8).
 const uint8_t CONFIG_LORA_SYNC_WORD = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;  // LoRa sync word byte: 0x00-0xFF; 0x12 is private.
 const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 12;  // LoRa preamble length in symbols: 2-65534, even values only.
 
 #define CONFIG_RADIO_OUTPUT_POWER   0  // SX1280 range: -18 to 13 dBm; do not exceed 3 dBm on the PA board.
 
-const uint16_t SAMPLE_RATE = 16000;
+const uint16_t SAMPLE_RATE = 22050;
 const size_t PACKET_HEADER_SIZE = 4;
 
 #if defined(USE_FLRC)
-// FLRC payload max is 127 bytes, so 60 samples + 4-byte header = 124 bytes. 
-const size_t SAMPLES_PER_PACKET = 60;
+// 30 stereo frames fit in the 127-byte FLRC FIFO: 4 byte sequence + 120 PCM bytes.
+const size_t PCM_CHANNELS = 2;
+const size_t FRAMES_PER_PACKET = 30;
+const size_t SAMPLES_PER_PACKET = FRAMES_PER_PACKET * PCM_CHANNELS;
+const uint32_t RADIO_SPI_HZ = FlrcLink::kSpiHz;
 #else
-const size_t SAMPLES_PER_PACKET = 120;
+const size_t PCM_CHANNELS = 1;
+const size_t FRAMES_PER_PACKET = 120;
+const size_t SAMPLES_PER_PACKET = FRAMES_PER_PACKET * PCM_CHANNELS;
+const uint32_t RADIO_SPI_HZ = 8000000;
 #endif
 
 const size_t PACKET_SIZE = PACKET_HEADER_SIZE + SAMPLES_PER_PACKET * sizeof(int16_t);
-const size_t PCM_BUFFER_SAMPLES = 2048;
+const size_t PCM_BUFFER_SAMPLES = 4096;
 const uint32_t STATS_PERIOD_MS = 1000;
-// One on-air packet per 60 samples at 16 kHz. I2S DMA can make 60 samples
-// ready immediately after the previous TX; sending then collides with RX
-// still reading the last packet (seq jumps, IAT stays ~4 ms).
-const uint32_t PACKET_PERIOD_US = (uint32_t)((1000000UL * SAMPLES_PER_PACKET) / SAMPLE_RATE);
+// LoRa still uses this grid. FLRC sends on TxDone instead of waiting a slot.
+const uint32_t PACKET_PERIOD_US = (uint32_t)((1000000UL * FRAMES_PER_PACKET) / SAMPLE_RATE);
 
-SPISettings radioSpiSettings(8000000, MSBFIRST, SPI_MODE0);
+SPISettings radioSpiSettings(RADIO_SPI_HZ, MSBFIRST, SPI_MODE0);
 SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUSY_PIN, SPI, radioSpiSettings);
+#if defined(USE_FLRC)
+FlrcLink flrc(SPI, RADIO_CS_PIN, RADIO_BUSY_PIN, RADIO_RX_PIN, RADIO_TX_PIN);
+#endif
 PcmRingBuffer pcmBuffer(PCM_BUFFER_SAMPLES);
 
 uint8_t txPacket[PACKET_SIZE];
@@ -85,6 +98,7 @@ int16_t packetSamples[SAMPLES_PER_PACKET];
 
 TaskHandle_t radioTaskHandle = nullptr;
 volatile bool radioReady = false;
+volatile bool txDoneFlag = false;
 
 uint32_t packetSequence = 0;
 uint32_t packetsSent = 0;
@@ -108,6 +122,7 @@ uint32_t samplesCaptured = 0;
 
 void IRAM_ATTR setFlag(void)
 {
+    txDoneFlag = true;
     BaseType_t woken = pdFALSE;
     if (radioTaskHandle != nullptr) {
         vTaskNotifyGiveFromISR(radioTaskHandle, &woken);
@@ -115,11 +130,22 @@ void IRAM_ATTR setFlag(void)
     }
 }
 
+void notifyRadioTask()
+{
+#if defined(USE_FLRC)
+    if (radioTaskHandle != nullptr) {
+        xTaskNotifyGive(radioTaskHandle);
+    }
+#endif
+}
+
 #if USE_I2S_INPUT
 void audioCaptureTask(void* /*pv*/)
 {
     int16_t stereo[I2S_LINK_DMA_LEN * 2];
+#if !defined(USE_FLRC)
     int16_t mono[I2S_LINK_DMA_LEN];
+#endif
 
     while (true) {
         size_t bytesRead = 0;
@@ -135,12 +161,22 @@ void audioCaptureTask(void* /*pv*/)
         }
 
         const size_t frames = bytesRead / (2 * sizeof(int16_t));
+#if defined(USE_FLRC)
+        pcmBuffer.pushN(stereo, frames * 2);
+        if (frames > 0) {
+            lastCapturedSample = stereo[frames * 2 - 2];
+        }
+#else
         for (size_t i = 0; i < frames; i++) {
             mono[i] = stereo[i * 2];
         }
         pcmBuffer.pushN(mono, frames);
-        lastCapturedSample = mono[frames - 1];
+        if (frames > 0) {
+            lastCapturedSample = mono[frames - 1];
+        }
+#endif
         samplesCaptured += frames;
+        notifyRadioTask();
     }
 }
 #else
@@ -159,7 +195,12 @@ void audioGenerateTask(void* /*pv*/)
         while ((int32_t)(now - nextBatchUs) >= 0) {
             for (uint32_t i = 0; i < batchSamples; i++) {
                 const int16_t sample = (int16_t)(sinf(phase) * 16000.0f);
+#if defined(USE_FLRC)
+                const int16_t pair[2] = { sample, sample };
+                pcmBuffer.pushN(pair, 2);
+#else
                 pcmBuffer.push(sample);
+#endif
                 lastCapturedSample = sample;
                 samplesCaptured++;
                 phase += phaseStep;
@@ -174,6 +215,7 @@ void audioGenerateTask(void* /*pv*/)
             }
             now = micros();
         }
+        notifyRadioTask();
 
         if ((int32_t)(now - nextBatchUs) > 10000) {
             nextBatchUs = now;
@@ -184,6 +226,7 @@ void audioGenerateTask(void* /*pv*/)
 }
 #endif
 
+#if !defined(USE_FLRC)
 void waitForSamples()
 {
     if (pcmBuffer.available() >= SAMPLES_PER_PACKET) { // check if the buffer has packets ready
@@ -235,6 +278,23 @@ bool startAudioPacket()
     packetsSent++;
     return true;
 }
+#endif
+
+#if defined(USE_FLRC)
+bool sendFlrcPacket()
+{
+    if (pcmBuffer.popN(packetSamples, SAMPLES_PER_PACKET) != SAMPLES_PER_PACKET) {
+        return false;
+    }
+
+    memcpy(txPacket, &packetSequence, PACKET_HEADER_SIZE);
+    packetSequence++;
+    memcpy(txPacket + PACKET_HEADER_SIZE, packetSamples, SAMPLES_PER_PACKET * sizeof(int16_t));
+
+    txDoneFlag = false;
+    return flrc.fastTransmit(txPacket, PACKET_SIZE);
+}
+#endif
 
 void noteTxStart(uint32_t startedUs)
 {
@@ -250,8 +310,8 @@ void noteTxStart(uint32_t startedUs)
     lastTxStartUs = startedUs;
 }
 
-// Next future slot on the 3.75 ms grid. Catching up by sending early is what
-// put the following packet inside the RX SPI window.
+#if !defined(USE_FLRC)
+// LoRa cannot turn the link around at the audio rate, so TX stays on this grid.
 uint32_t nextFutureSlot(uint32_t slotUs, uint32_t nowUs)
 {
     if ((int32_t)(nowUs - slotUs) < 0) {
@@ -262,6 +322,7 @@ uint32_t nextFutureSlot(uint32_t slotUs, uint32_t nowUs)
     packetsLate += steps;
     return slotUs + steps * PACKET_PERIOD_US;
 }
+#endif
 
 void radioTransmitTask(void* /*pv*/)
 {
@@ -269,6 +330,38 @@ void radioTransmitTask(void* /*pv*/)
         vTaskDelay(1);
     }
 
+#if defined(USE_FLRC)
+    while (true) {
+        while (pcmBuffer.available() < SAMPLES_PER_PACKET) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
+
+        const uint32_t t0 = micros();
+        const bool sent = sendFlrcPacket();
+        lastStartTransmitUs = micros() - t0;
+        if (lastStartTransmitUs > maxStartTransmitUs) {
+            maxStartTransmitUs = lastStartTransmitUs;
+        }
+        if (!sent) {
+            txStartFailures++;
+            flrc.setPaIdle();
+            continue;
+        }
+
+        packetsSent++;
+        noteTxStart(micros());
+
+        const uint32_t air0 = micros();
+        while (!txDoneFlag) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
+        lastFinishTransmitUs = micros() - air0;
+        if (lastFinishTransmitUs > maxFinishTransmitUs) {
+            maxFinishTransmitUs = lastFinishTransmitUs;
+        }
+        flrc.setPaIdle();
+    }
+#else
     while (pcmBuffer.available() < SAMPLES_PER_PACKET * 2) {
         vTaskDelay(1);
     }
@@ -286,9 +379,8 @@ void radioTransmitTask(void* /*pv*/)
         if (lastFinishTransmitUs > maxFinishTransmitUs) {
             maxFinishTransmitUs = lastFinishTransmitUs;
         }
-        // Pacing logic
         nextStartUs += PACKET_PERIOD_US;
-        waitForSamples();        
+        waitForSamples();
         nextStartUs = nextFutureSlot(nextStartUs, micros());
         waitUntilUs(nextStartUs);
 
@@ -296,6 +388,7 @@ void radioTransmitTask(void* /*pv*/)
         noteTxStart(startedUs);
         startAudioPacket();
     }
+#endif
 }
 
 void printStats()
@@ -400,10 +493,14 @@ void printConfiguration()
     Serial.print(PACKET_SIZE);
     Serial.print(F(" samplesPerPacket="));
     Serial.print(SAMPLES_PER_PACKET);
+    Serial.print(F(" channels="));
+    Serial.print(PCM_CHANNELS);
     Serial.print(F(" pcmBufferSamples="));
     Serial.print(PCM_BUFFER_SAMPLES);
-    Serial.print(F(" packetPeriodUs="));
+    Serial.print(F(" framePeriodUs="));
     Serial.print(PACKET_PERIOD_US);
+    Serial.print(F(" spiHz="));
+    Serial.print(RADIO_SPI_HZ);
 #if USE_I2S_INPUT
     Serial.print(F(" pcmSource=i2sSlave bck="));
     Serial.print(I2S_LINK_BCK_PIN);
@@ -467,6 +564,21 @@ void setup()
     if (state != RADIOLIB_ERR_NONE) {
         Serial.print(F("Unable to set configuration, code "));
         Serial.println(state);
+        while (true) {
+            delay(10);
+        }
+    }
+
+    state = radio.fixedPacketLengthMode((uint8_t)PACKET_SIZE);
+    if (state != RADIOLIB_ERR_NONE) {
+        Serial.print(F("Unable to set fixed packet length, code "));
+        Serial.println(state);
+        while (true) {
+            delay(10);
+        }
+    }
+    if (!flrc.enableAutoFs() || !flrc.armTxIrq()) {
+        Serial.println(F("Unable to arm fast FLRC transmit"));
         while (true) {
             delay(10);
         }

@@ -1,13 +1,18 @@
 /*
   RX pipeline:
-    1) DIO interrupt only sets a flag
-    2) Radio task reads the packet, validates it, and writes PCM into a ring buffer
-    3) I2S master plays 16 kHz stereo (mono duplicated to L/R) to a DAC
+    1) DIO1 only wakes the radio task
+    2) That task copies the FLRC FIFO and clears the IRQ before parsing PCM
+    3) I2S master plays the interleaved stereo stream
+
+  The copy stays in continuous RX. RadioLib's readData() drops the radio into
+  standby for the whole SPI transaction, and the next packet arrives during
+  that gap.
 */
 
 #include <RadioLib.h>
 #include "PcmRingBuffer.h"
 #include "I2sLink.h"
+#include "FlrcLink.h"
 
 #define I2C_SDA                     18
 #define I2C_SCL                     17
@@ -33,18 +38,18 @@
 #define CONFIG_RADIO_FREQ           2480.0  // RF carrier frequency in MHz. Supported range: 2400-2500 MHz.
 #define CONFIG_FLRC_BIT_RATE        1300     // FLRC data rate in kbps. Supported values: 260, 325, 520, 650, 1000, or 1300.
 
-// ****Comment out USE_FLRC to test with LoRa instead****
-// #define USE_FLRC
+// Comment out USE_FLRC to build the SX1280 LoRa path instead.
+#define USE_FLRC
 
-const uint8_t CONFIG_FLRC_CODING_RATE = 3;  // FLRC coding rate: 2-4 (2=1/2, 3=3/4, 4=uncoded).
+const uint8_t CONFIG_FLRC_CODING_RATE = 4;  // FLRC coding rate: 2-4 (2=1/2, 3=3/4, 4=uncoded). OpenFLRC runs uncoded.
 const uint16_t CONFIG_FLRC_PREAMBLE_BITS = 16;  // FLRC preamble length in bits. Range: 4-32, in multiples of 4.
-const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_1_0;  // FLRC Gaussian shaping: RADIOLIB_SHAPING_NONE, RADIOLIB_SHAPING_0_5, or RADIOLIB_SHAPING_1_0.
+const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_0_5;  // FLRC Gaussian shaping: RADIOLIB_SHAPING_NONE, RADIOLIB_SHAPING_0_5, or RADIOLIB_SHAPING_1_0.
 
 const float CONFIG_LORA_BANDWIDTH_KHZ = 1625;  // LoRa bandwidth in kHz. Supported values: 203.125, 406.25, 812.5, or 1625.
 const uint8_t CONFIG_LORA_SPREADING_FACTOR = 5;  // LoRa spreading factor. Range: 5-12.
 const uint8_t CONFIG_LORA_CODING_RATE = 5;  // LoRa coding-rate denominator. Range: 4-8 (coding rates 4/4 through 4/8).
 const uint8_t CONFIG_LORA_SYNC_WORD = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;  // LoRa sync word byte. Range: 0x00-0xFF; 0x12 is the private sync word.
-const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 12;  // LoRa preamble length in symbols. Range: 2-65534, even values only.
+const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 16;  // LoRa preamble length in symbols. Range: 2-65534, even values only.
 
 /*
  * SX1280 output power range: -18 to 13 dBm. The 2.4G version without a PA
@@ -53,22 +58,31 @@ const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 12;  // LoRa preamble length in sy
 // Transmit output power in dBm. Keep within the SX1280 and board limits above.
 #define CONFIG_RADIO_OUTPUT_POWER   0
 
-const uint16_t SAMPLE_RATE = 16000;
+const uint16_t SAMPLE_RATE = 22050;
 const size_t PACKET_HEADER_SIZE = 4;
 
 #if defined(USE_FLRC)
-const size_t SAMPLES_PER_PACKET = 60;
+const size_t PCM_CHANNELS = 2;
+const size_t FRAMES_PER_PACKET = 30;
+const size_t SAMPLES_PER_PACKET = FRAMES_PER_PACKET * PCM_CHANNELS;
+const uint32_t RADIO_SPI_HZ = FlrcLink::kSpiHz;
 #else
-const size_t SAMPLES_PER_PACKET = 120;
+const size_t PCM_CHANNELS = 1;
+const size_t FRAMES_PER_PACKET = 120;
+const size_t SAMPLES_PER_PACKET = FRAMES_PER_PACKET * PCM_CHANNELS;
+const uint32_t RADIO_SPI_HZ = 8000000;
 #endif
 
 const size_t PACKET_SIZE = PACKET_HEADER_SIZE + SAMPLES_PER_PACKET * sizeof(int16_t);
 const size_t PLAYOUT_PREROLL_SAMPLES = SAMPLES_PER_PACKET * 16;
-const size_t PCM_BUFFER_SAMPLES = 2048;
+const size_t PCM_BUFFER_SAMPLES = 4096;
 const uint32_t STATS_PERIOD_MS = 1000;
 
-SPISettings radioSpiSettings(8000000, MSBFIRST, SPI_MODE0);
+SPISettings radioSpiSettings(RADIO_SPI_HZ, MSBFIRST, SPI_MODE0);
 SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUSY_PIN, SPI, radioSpiSettings);
+#if defined(USE_FLRC)
+FlrcLink flrc(SPI, RADIO_CS_PIN, RADIO_BUSY_PIN, RADIO_RX_PIN, RADIO_TX_PIN);
+#endif
 PcmRingBuffer pcmBuffer(PCM_BUFFER_SAMPLES);
 
 uint8_t rxPacket[PACKET_SIZE];
@@ -124,6 +138,35 @@ void IRAM_ATTR setFlag(void)
 
 void audioPlayTask(void* /*pv*/)
 {
+#if defined(USE_FLRC)
+    int16_t frames[I2S_LINK_DMA_LEN * 2];
+    int16_t lastL = 0;
+    int16_t lastR = 0;
+
+    while (pcmBuffer.available() < PLAYOUT_PREROLL_SAMPLES) {
+        vTaskDelay(1);
+    }
+    i2sLinkStart();
+
+    while (true) {
+        const size_t need = I2S_LINK_DMA_LEN * 2;
+        const size_t got = pcmBuffer.popN(frames, need);
+        const size_t even = got & ~((size_t)1);
+        if (even >= 2) {
+            lastL = frames[even - 2];
+            lastR = frames[even - 1];
+            lastPlayedSample = lastL;
+            samplesPlayed += even / 2;
+        }
+        for (size_t i = even; i < need; i += 2) {
+            frames[i] = lastL;
+            frames[i + 1] = lastR;
+        }
+
+        size_t bytesWritten = 0;
+        i2s_write(I2S_LINK_PORT, frames, need * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
+    }
+#else
     int16_t stereo[I2S_LINK_DMA_LEN * 2];
 
     while (pcmBuffer.available() < PLAYOUT_PREROLL_SAMPLES) {
@@ -145,15 +188,15 @@ void audioPlayTask(void* /*pv*/)
         size_t bytesWritten = 0;
         i2s_write(I2S_LINK_PORT, stereo, sizeof(stereo), &bytesWritten, portMAX_DELAY);
     }
+#endif
 }
 
 void processPacket(size_t packetLength, int state, float packetRssi, float packetSnr)
 {
     if (state != RADIOLIB_ERR_NONE) {
+        // Noise that passes the sync correlator fails the CRC. Count it.
+        // Printing here runs on the radio task for every false detect.
         receiveErrors++;
-        Serial.print(F("\nreceive Error Code:"));
-        Serial.print(state);
-        Serial.print(F("\n"));
         return;
     }
 
@@ -254,6 +297,42 @@ void radioReceiveTask(void* /*pv*/)
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
+#if defined(USE_FLRC)
+        // A queued notify can wake us after the IRQ was already cleared.
+        while (digitalRead(RADIO_DIO1_PIN) == HIGH) {
+            uint32_t t0 = micros();
+            float packetRssi = 0.0f;
+            uint16_t irq = 0;
+            const bool ok = flrc.fastReceive(rxPacket, PACKET_SIZE, &packetRssi, &irq);
+            lastReadDataUs = micros() - t0;
+            if (lastReadDataUs > maxReadDataUs) {
+                maxReadDataUs = lastReadDataUs;
+            }
+
+            if (!ok) {
+                receiveErrors++;
+                t0 = micros();
+                const int rxState = radio.startReceive();
+                lastStartReceiveUs = micros() - t0;
+                if (lastStartReceiveUs > maxStartReceiveUs) {
+                    maxStartReceiveUs = lastStartReceiveUs;
+                }
+                if (rxState != RADIOLIB_ERR_NONE) {
+                    receiveErrors++;
+                }
+                break;
+            }
+
+            const bool good = (irq & RADIOLIB_SX128X_IRQ_RX_DONE)
+                && !(irq & (RADIOLIB_SX128X_IRQ_CRC_ERROR | RADIOLIB_SX128X_IRQ_HEADER_ERROR));
+            processPacket(
+                PACKET_SIZE,
+                good ? RADIOLIB_ERR_NONE : RADIOLIB_ERR_CRC_MISMATCH,
+                packetRssi,
+                0.0f
+            );
+        }
+#else
         uint32_t t0 = micros();
         const int state = radio.readData(rxPacket, PACKET_SIZE);
         lastReadDataUs = micros() - t0;
@@ -279,6 +358,7 @@ void radioReceiveTask(void* /*pv*/)
         }
 
         processPacket(PACKET_SIZE, state, packetRssi, packetSnr);
+#endif
     }
 }
 
@@ -290,8 +370,7 @@ void printStats()
     const uint32_t missDelta = packetsMissing - lastStatsPacketsMissing;
     const uint32_t offeredDelta = rxDelta + missDelta;
     const uint32_t offeredTotal = packetsReceived + packetsMissing;
-    const float pdrWindow = (offeredDelta == 0) ? 100.0f : (100.0f * (float)rxDelta / (float)offeredDelta);
-    const float pdrTotal = (offeredTotal == 0) ? 100.0f : (100.0f * (float)packetsReceived / (float)offeredTotal);
+    const float pdrTotal = (offeredTotal == 0) ? 0.0f : (100.0f * (float)packetsReceived / (float)offeredTotal);
     const size_t payloadBytes = PACKET_SIZE - PACKET_HEADER_SIZE;
     const float kbps = (elapsedMs == 0) ? 0.0f : (8.0f * (float)rxDelta * (float)payloadBytes / (float)elapsedMs);
     const float rssiAvg = (packetsReceived == 0) ? 0.0f : (rssiSum / (float)packetsReceived);
@@ -309,9 +388,11 @@ void printStats()
     Serial.print(F(" invalid="));
     Serial.print(packetsInvalid);
     Serial.print(F(" pdr%="));
-    Serial.print(pdrWindow, 2);
-    Serial.print('/');
-    Serial.print(pdrTotal, 2);
+    if (offeredTotal == 0) {
+        Serial.print(F("n/a"));
+    } else {
+        Serial.print(pdrTotal, 2);
+    }
     Serial.print(F(" kbps="));
     Serial.print(kbps, 2);
     Serial.print(F(" rssi="));
@@ -425,10 +506,14 @@ void printConfiguration()
     Serial.print(PACKET_SIZE);
     Serial.print(F(" samplesPerPacket="));
     Serial.print(SAMPLES_PER_PACKET);
+    Serial.print(F(" channels="));
+    Serial.print(PCM_CHANNELS);
     Serial.print(F(" pcmBufferSamples="));
     Serial.print(PCM_BUFFER_SAMPLES);
     Serial.print(F(" playoutPrerollSamples="));
     Serial.print(PLAYOUT_PREROLL_SAMPLES);
+    Serial.print(F(" spiHz="));
+    Serial.print(RADIO_SPI_HZ);
     Serial.print(F(" i2s=masterTx bck="));
     Serial.print(I2S_LINK_BCK_PIN);
     Serial.print(F(" ws="));
@@ -488,6 +573,21 @@ void setup()
     if (state != RADIOLIB_ERR_NONE) {
         Serial.print(F("Unable to set configuration, code "));
         Serial.println(state);
+        while (true) {
+            delay(10);
+        }
+    }
+
+    state = radio.fixedPacketLengthMode((uint8_t)PACKET_SIZE);
+    if (state != RADIOLIB_ERR_NONE) {
+        Serial.print(F("Unable to set fixed packet length, code "));
+        Serial.println(state);
+        while (true) {
+            delay(10);
+        }
+    }
+    if (!flrc.setSyncErrorTolerance(2)) {
+        Serial.println(F("Unable to set FLRC sync word tolerance"));
         while (true) {
             delay(10);
         }
