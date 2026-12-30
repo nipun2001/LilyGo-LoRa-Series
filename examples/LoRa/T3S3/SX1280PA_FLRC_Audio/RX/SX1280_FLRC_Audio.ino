@@ -1,18 +1,26 @@
 /*
   RX pipeline:
     1) DIO1 only wakes the radio task
-    2) That task copies the FLRC FIFO and clears the IRQ before parsing PCM
-    3) I2S master plays the interleaved stereo stream
+    2) FLRC copies the FIFO and clears the IRQ before parsing. LoRa uses readData()
+    3) With USE_CODEC, the codec payload is decoded to PCM and pushed into the ring
+    4) I2S master plays that stereo PCM
 
-  The copy stays in continuous RX. RadioLib's readData() drops the radio into
-  standby for the whole SPI transaction, and the next packet arrives during
-  that gap.
+  The codec is selected in platformio.ini and USE_FLRC in LinkConfig.h so this
+  sketch matches TX.
+
+  The FLRC copy stays in continuous RX. RadioLib's readData() drops the radio
+  into standby for the whole SPI transaction, and the next packet arrives
+  during that gap.
 */
 
 #include <RadioLib.h>
+#include "LinkConfig.h"
 #include "PcmRingBuffer.h"
 #include "I2sLink.h"
 #include "FlrcLink.h"
+#if defined(USE_CODEC)
+#include "CodecLink.h"
+#endif
 
 #define I2C_SDA                     18
 #define I2C_SCL                     17
@@ -35,47 +43,25 @@
 #define RADIO_TX_PIN                10
 #define BOARD_VARIANT_NAME          "T3-S3-SX1280PA"
 
-#define CONFIG_RADIO_FREQ           2480.0  // RF carrier frequency in MHz. Supported range: 2400-2500 MHz.
-#define CONFIG_FLRC_BIT_RATE        1300     // FLRC data rate in kbps. Supported values: 260, 325, 520, 650, 1000, or 1300.
-
-// Comment out USE_FLRC to build the SX1280 LoRa path instead.
-#define USE_FLRC
-
-const uint8_t CONFIG_FLRC_CODING_RATE = 4;  // FLRC coding rate: 2-4 (2=1/2, 3=3/4, 4=uncoded). OpenFLRC runs uncoded.
-const uint16_t CONFIG_FLRC_PREAMBLE_BITS = 16;  // FLRC preamble length in bits. Range: 4-32, in multiples of 4.
-const uint8_t CONFIG_FLRC_DATA_SHAPING = RADIOLIB_SHAPING_0_5;  // FLRC Gaussian shaping: RADIOLIB_SHAPING_NONE, RADIOLIB_SHAPING_0_5, or RADIOLIB_SHAPING_1_0.
-
-const float CONFIG_LORA_BANDWIDTH_KHZ = 1625;  // LoRa bandwidth in kHz. Supported values: 203.125, 406.25, 812.5, or 1625.
-const uint8_t CONFIG_LORA_SPREADING_FACTOR = 5;  // LoRa spreading factor. Range: 5-12.
-const uint8_t CONFIG_LORA_CODING_RATE = 5;  // LoRa coding-rate denominator. Range: 4-8 (coding rates 4/4 through 4/8).
-const uint8_t CONFIG_LORA_SYNC_WORD = RADIOLIB_SX128X_SYNC_WORD_PRIVATE;  // LoRa sync word byte. Range: 0x00-0xFF; 0x12 is the private sync word.
-const uint16_t CONFIG_LORA_PREAMBLE_SYMBOLS = 16;  // LoRa preamble length in symbols. Range: 2-65534, even values only.
-
 /*
  * SX1280 output power range: -18 to 13 dBm. The 2.4G version without a PA
  * supports up to 13 dBm; for the built-in PA version, do not exceed 3 dBm.
  */
-// Transmit output power in dBm. Keep within the SX1280 and board limits above.
-#define CONFIG_RADIO_OUTPUT_POWER   0
+#define CONFIG_RADIO_OUTPUT_POWER   -3
 
-const uint16_t SAMPLE_RATE = 22050;
-const size_t PACKET_HEADER_SIZE = 4;
-
+constexpr size_t PCM_BUFFER_SAMPLES = 8192;
+// Preroll target, rounded up to whole packets.
+constexpr uint32_t PLAYOUT_PREROLL_MS = 40;
+constexpr size_t PLAYOUT_PREROLL_FRAMES = (size_t)SAMPLE_RATE * PLAYOUT_PREROLL_MS / 1000;
+constexpr size_t PLAYOUT_PREROLL_PACKETS = (PLAYOUT_PREROLL_FRAMES + FRAMES_PER_PACKET - 1) / FRAMES_PER_PACKET;
+constexpr size_t PLAYOUT_PREROLL_SAMPLES = PLAYOUT_PREROLL_PACKETS * SAMPLES_PER_PACKET;
+static_assert(PLAYOUT_PREROLL_SAMPLES > 0 && PLAYOUT_PREROLL_SAMPLES <= PCM_BUFFER_SAMPLES,
+              "Playout preroll must fit in the PCM ring");
 #if defined(USE_FLRC)
-const size_t PCM_CHANNELS = 2;
-const size_t FRAMES_PER_PACKET = 30;
-const size_t SAMPLES_PER_PACKET = FRAMES_PER_PACKET * PCM_CHANNELS;
 const uint32_t RADIO_SPI_HZ = FlrcLink::kSpiHz;
 #else
-const size_t PCM_CHANNELS = 1;
-const size_t FRAMES_PER_PACKET = 120;
-const size_t SAMPLES_PER_PACKET = FRAMES_PER_PACKET * PCM_CHANNELS;
 const uint32_t RADIO_SPI_HZ = 8000000;
 #endif
-
-const size_t PACKET_SIZE = PACKET_HEADER_SIZE + SAMPLES_PER_PACKET * sizeof(int16_t);
-const size_t PLAYOUT_PREROLL_SAMPLES = SAMPLES_PER_PACKET * 16;
-const size_t PCM_BUFFER_SAMPLES = 4096;
 const uint32_t STATS_PERIOD_MS = 1000;
 
 SPISettings radioSpiSettings(RADIO_SPI_HZ, MSBFIRST, SPI_MODE0);
@@ -84,6 +70,14 @@ SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUS
 FlrcLink flrc(SPI, RADIO_CS_PIN, RADIO_BUSY_PIN, RADIO_RX_PIN, RADIO_TX_PIN);
 #endif
 PcmRingBuffer pcmBuffer(PCM_BUFFER_SAMPLES);
+#if defined(USE_CODEC)
+// Global because the decoder keeps its codec memory inline.
+LinkDecoder decoder;
+int16_t decodedPcm[SAMPLES_PER_PACKET];
+uint32_t decodeFailures = 0;
+uint32_t lastDecodeUs = 0;
+uint32_t maxDecodeUs = 0;
+#endif
 
 uint8_t rxPacket[PACKET_SIZE];
 TaskHandle_t radioTaskHandle = nullptr;
@@ -138,7 +132,6 @@ void IRAM_ATTR setFlag(void)
 
 void audioPlayTask(void* /*pv*/)
 {
-#if defined(USE_FLRC)
     int16_t frames[I2S_LINK_DMA_LEN * 2];
     int16_t lastL = 0;
     int16_t lastR = 0;
@@ -166,29 +159,6 @@ void audioPlayTask(void* /*pv*/)
         size_t bytesWritten = 0;
         i2s_write(I2S_LINK_PORT, frames, need * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
     }
-#else
-    int16_t stereo[I2S_LINK_DMA_LEN * 2];
-
-    while (pcmBuffer.available() < PLAYOUT_PREROLL_SAMPLES) {
-        vTaskDelay(1);
-    }
-    i2sLinkStart();
-
-    while (true) {
-        for (size_t i = 0; i < I2S_LINK_DMA_LEN; i++) {
-            int16_t sample = lastPlayedSample;
-            if (pcmBuffer.pop(&sample)) {
-                lastPlayedSample = sample;
-                samplesPlayed++;
-            }
-            stereo[i * 2] = lastPlayedSample;
-            stereo[i * 2 + 1] = lastPlayedSample;
-        }
-
-        size_t bytesWritten = 0;
-        i2s_write(I2S_LINK_PORT, stereo, sizeof(stereo), &bytesWritten, portMAX_DELAY);
-    }
-#endif
 }
 
 void processPacket(size_t packetLength, int state, float packetRssi, float packetSnr)
@@ -200,15 +170,31 @@ void processPacket(size_t packetLength, int state, float packetRssi, float packe
         return;
     }
 
-    if (packetLength != PACKET_SIZE || (packetLength - PACKET_HEADER_SIZE) % 2 != 0) {
+    if (packetLength != PACKET_SIZE) {
         packetsInvalid++;
         return;
     }
+
+#if defined(USE_CODEC)
+    const uint16_t codecBytes = (uint16_t)rxPacket[4] | ((uint16_t)rxPacket[5] << 8);
+    if (codecBytes == 0 || codecBytes > CODEC_PAYLOAD_BYTES) {
+        packetsInvalid++;
+        return;
+    }
+#else
+    if ((packetLength - PACKET_HEADER_SIZE) % 2 != 0) {
+        packetsInvalid++;
+        return;
+    }
+#endif
 
     const uint32_t sequence = (uint32_t)rxPacket[0]
         | ((uint32_t)rxPacket[1] << 8)
         | ((uint32_t)rxPacket[2] << 16)
         | ((uint32_t)rxPacket[3] << 24);
+
+    uint32_t concealFrames = 0;
+    bool resetDecoder = false;
 
     if (!receivedFirstPacket) {
 
@@ -231,6 +217,13 @@ void processPacket(size_t packetLength, int state, float packetRssi, float packe
             // A forward jump: count the missing sequence numbers.
             packetsMissing += delta;
             expectedSequence = sequence + 1;
+#if defined(USE_CODEC)
+            if (delta <= CODEC_MAX_CONCEAL_FRAMES) {
+                concealFrames = delta;
+            } else {
+                resetDecoder = true;
+            }
+#endif
 
         } else {
 
@@ -281,11 +274,34 @@ void processPacket(size_t packetLength, int state, float packetRssi, float packe
     lastArrivalUs = nowUs;
     haveArrival = true;
 
+#if defined(USE_CODEC)
+    if (resetDecoder) {
+        decoder.reset();
+    }
+    for (uint32_t i = 0; i < concealFrames; i++) {
+        const int concealed = decoder.conceal(decodedPcm);
+        if (concealed > 0) {
+            pcmBuffer.pushN(decodedPcm, (size_t)concealed * PCM_CHANNELS);
+        }
+    }
+    const uint32_t decodeStartUs = micros();
+    const int decoded = decoder.decode(rxPacket + PACKET_HEADER_SIZE, (int)codecBytes, decodedPcm);
+    lastDecodeUs = micros() - decodeStartUs;
+    if (lastDecodeUs > maxDecodeUs) {
+        maxDecodeUs = lastDecodeUs;
+    }
+    if (decoded < 1) {
+        decodeFailures++;
+        return;
+    }
+    pcmBuffer.pushN(decodedPcm, (size_t)decoded * PCM_CHANNELS);
+#else
     const size_t sampleCount = (packetLength - PACKET_HEADER_SIZE) / sizeof(int16_t);
     pcmBuffer.pushN(
         reinterpret_cast<const int16_t*>(&rxPacket[PACKET_HEADER_SIZE]),
         sampleCount
     );
+#endif
 }
 
 void radioReceiveTask(void* /*pv*/)
@@ -387,6 +403,19 @@ void printStats()
     Serial.print(receiveErrors);
     Serial.print(F(" invalid="));
     Serial.print(packetsInvalid);
+#if defined(USE_CODEC)
+    Serial.print(F(" dec="));
+    Serial.print(decodeFailures);
+    Serial.print(F(" plc="));
+    Serial.print(decoder.concealedCount());
+    Serial.print(F(" decUs="));
+    Serial.print(lastDecodeUs);
+    Serial.print('/');
+    Serial.print(maxDecodeUs);
+#endif
+    // ESP-IDF reports the high-water mark in bytes.
+    Serial.print(F(" rxStackFree="));
+    Serial.print(radioTaskHandle != nullptr ? (uint32_t)uxTaskGetStackHighWaterMark(radioTaskHandle) : 0);
     Serial.print(F(" pdr%="));
     if (offeredTotal == 0) {
         Serial.print(F("n/a"));
@@ -502,6 +531,8 @@ void printConfiguration()
     Serial.print(CONFIG_RADIO_OUTPUT_POWER);
     Serial.print(F(" sampleRateHz="));
     Serial.print(SAMPLE_RATE);
+    Serial.print(F(" codec="));
+    Serial.print(CODEC_NAME);
     Serial.print(F(" packetBytes="));
     Serial.print(PACKET_SIZE);
     Serial.print(F(" samplesPerPacket="));
@@ -568,7 +599,8 @@ void setup()
     radio.setRfSwitchPins(RADIO_RX_PIN, RADIO_TX_PIN);
 
 #if defined(USE_FLRC)
-    uint8_t syncWord[] = {0x03, 0x23, 0x45, 0x68};
+    uint8_t syncWord[4];
+    linkCopyFlrcSyncWord(syncWord);
     state = radio.setSyncWord(syncWord, 4);
     if (state != RADIOLIB_ERR_NONE) {
         Serial.print(F("Unable to set configuration, code "));
@@ -607,8 +639,23 @@ void setup()
     }
     Serial.println(F("[I2S] master TX armed, clocks start after preroll"));
 
+#if defined(USE_CODEC)
+    if (!decoder.begin()) {
+        Serial.print(F("[CODEC] decoder init failed: "));
+        Serial.println(CODEC_NAME);
+        while (true) {
+            delay(10);
+        }
+    }
+#endif
+
     xTaskCreatePinnedToCore(audioPlayTask, "pcmOut", 4096, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(radioReceiveTask, "radioRx", 4096, NULL, 3, &radioTaskHandle, 1);
+    if (xTaskCreatePinnedToCore(radioReceiveTask, "radioRx", CODEC_DECODER_STACK_BYTES, NULL, 3, &radioTaskHandle, 1) != pdPASS) {
+        Serial.println(F("[RX] radioRx task creation failed"));
+        while (true) {
+            delay(10);
+        }
+    }
     radioReady = true;
 
     state = radio.startReceive();

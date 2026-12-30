@@ -1,0 +1,20 @@
+{
+  "name": "liblc3",
+  "version": "1.1.3",
+  "description": "Low Complexity Communication Codec (LC3)",
+  "keywords": "lc3, audio, codec",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/google/liblc3.git"
+  },
+  "frameworks": "*",
+  "platforms": "*",
+  "headers": "lc3.h",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src",
+    "srcFilter": ["-<*>", "+<*.c>"],
+    "flags": ["-DLC3_PLUS=0", "-DLC3_PLUS_HR=0", "-O2", "-ffast-math"]
+  }
+}

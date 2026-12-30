@@ -8,9 +8,9 @@
 #include <string.h>
 
 // Fast FLRC datapath adapted from OpenFLRC (Franco Arenas et al.).
-// RadioLib still programs the modem. Each packet after that is one 18 MHz
-// SPI burst: RadioLib's per-packet setup (and its byte-by-byte SPI HAL)
-// is what held the turnaround above the stereo packet interval.
+// RadioLib still programs the modem. RadioLib's per-packet setup (and its
+// byte-by-byte SPI HAL) is what held the turnaround above the stereo packet
+// interval.
 //
 // Receive stays in continuous RX. The FIFO is copied and the IRQ is cleared
 // before the caller parses audio, which is the paper's inverted pipeline.

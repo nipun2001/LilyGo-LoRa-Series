@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <assert.h>
 #include <string.h>
 
 // SPSC PCM ring buffer. Producer and consumer may run on different tasks.
@@ -18,6 +19,7 @@ public:
           windowMin(capacitySamples),
           windowMax(0)
     {
+        assert(capacitySamples >= 2 && (capacitySamples & 1U) == 0);
         data = new int16_t[capacitySamples];
     }
 
@@ -77,26 +79,38 @@ public:
         return true;
     }
 
-    // One lock for the whole copy. Per-sample locking stalls the radio task
-    // while I2S is filling the other side of the buffer.
     size_t popN(int16_t* dest, size_t n)
     {
+        if (dest == nullptr || (n & 1U)) {
+            return 0;
+        }
+
         portENTER_CRITICAL(&mux);
-        size_t got = (n < count) ? n : count;
+
+        const size_t got = (n < count) ? n : count;
+
         if (got < n) {
             underflows += (uint32_t)(n - got);
         }
+
         copyOutLocked(dest, got);
+
         portEXIT_CRITICAL(&mux);
+
         return got;
     }
 
+    // One lock for the whole copy. Partial writes keep L/R pairs intact
+    // and count the samples that did not fit as overflow.
     size_t pushN(const int16_t* src, size_t n)
     {
+        if (src == nullptr || n == 0 || (n & 1U)) {
+            return 0;
+        }
+
         portENTER_CRITICAL(&mux);
         size_t space = capacity - count;
         size_t put = (n < space) ? n : space;
-        // Keep L/R pairs intact when a stereo chunk does not fit.
         if (put < n && (put & 1U)) {
             put--;
         }

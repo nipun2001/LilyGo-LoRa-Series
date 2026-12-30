@@ -46,7 +46,7 @@ inline bool i2sLinkBegin(i2s_mode_t direction, uint32_t sampleRate)
     if (i2s_set_pin(I2S_LINK_PORT, &pins) != ESP_OK) {
         return false;
     }
-    // Weakest pad drive: 512 kHz I2S edges sit next to the 2.4 GHz radio.
+    // Weakest pad drive: I2S edges sit next to the 2.4 GHz radio.
     gpio_set_drive_capability((gpio_num_t)I2S_LINK_BCK_PIN, GPIO_DRIVE_CAP_0);
     gpio_set_drive_capability((gpio_num_t)I2S_LINK_WS_PIN, GPIO_DRIVE_CAP_0);
     gpio_set_drive_capability((gpio_num_t)I2S_LINK_SD_PIN, GPIO_DRIVE_CAP_0);
